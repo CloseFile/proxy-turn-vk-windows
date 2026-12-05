@@ -574,17 +574,14 @@ type tokenDetail struct {
 }
 
 func isVkLoggedIn(uri string) bool {
-	// Only m.vk.com/feed (and variations with query/hash) means fully logged in.
-	// Intermediary pages (SMS confirmation, etc.) are on m.vk.com/* paths too,
-	// so we must be very specific — only /feed is the canonical post-login page.
-	if !strings.Contains(uri, "m.vk.com/feed") {
-		return false
-	}
+	// Only /feed on the mobile VK site marks a completed login. Other pages on
+	// the same host can be part of login, e.g. SMS confirmation.
 	u, err := url.Parse(uri)
-	if err != nil {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Path != "/feed" {
 		return false
 	}
-	return strings.TrimPrefix(u.Path, "/") == "feed"
+	host := u.Hostname()
+	return strings.EqualFold(host, "m.vk.com") || strings.EqualFold(host, "m.vk.ru")
 }
 
 func navStartingHandlerInvoke(this, sender, argsPtr uintptr) uintptr {
@@ -600,7 +597,7 @@ func navStartingHandlerInvoke(this, sender, argsPtr uintptr) uintptr {
 	vkLogf("NavigationStarting: %s", uri)
 
 	if isVkLoggedIn(uri) {
-		vkLogf("Login detected on m.vk.com")
+		vkLogf("Login detected")
 		select {
 		case loginDoneCh <- struct{}{}:
 		default:
