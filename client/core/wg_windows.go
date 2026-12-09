@@ -317,8 +317,20 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 			globalDNSProxy = nil
 		}
 		for iface, orig := range originalDNSByIf {
+			current, ok := getInterfaceDNSOK(iface)
+			if !ok {
+				log.Printf("[DNS] Не удалось прочитать DNS на %s; резерв оставлен", iface)
+				delete(originalDNSByIf, iface)
+				continue
+			}
+			if !isOurDNSOverride(current, orig) {
+				log.Printf("[DNS] DNS на %s изменён во время сеанса (%v); не восстанавливаю", iface, current)
+				forgetOriginalDNS(iface)
+				delete(originalDNSByIf, iface)
+				continue
+			}
 			if err := restoreInterfaceDNS(iface, orig); err != nil {
-				log.Printf("[DNS] Не удалось восстановить DNS на %s: %v", iface, err)
+				log.Printf("[DNS] Не удалось восстановить DNS на %s: %v (резерв оставлен)", iface, err)
 			} else {
 				forgetOriginalDNS(iface)
 			}
@@ -527,19 +539,7 @@ func getInterfaceDNSOK(iface string) ([]string, bool) {
 	if err != nil {
 		return nil, false
 	}
-	var servers []string
-	for _, line := range strings.Split(string(out), "\n") {
-		s := strings.TrimSpace(line)
-		// Строки вида "8.8.8.8" или "10.0.0.1" в выводе netsh. Пропускаем заголовки/пустые.
-		if s == "" || strings.Contains(s, " ") {
-			continue
-		}
-		if net.ParseIP(s) == nil {
-			continue
-		}
-		servers = append(servers, s)
-	}
-	return servers, true
+	return parseInterfaceDNSOutput(out), true
 }
 
 // setInterfaceDNS ставит список DNS-серверов на интерфейс. Первый сервер

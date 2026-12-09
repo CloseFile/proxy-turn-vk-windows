@@ -338,10 +338,13 @@ func overrideInterfaceDNS(iface string) {
 		return
 	}
 	orig, ok := getInterfaceDNSOK(iface)
-	if ok {
-		rememberOriginalDNS(iface, orig)
-	} else {
-		log.Printf("[DNS] Не удалось прочитать исходный DNS %s; резерв не создан", iface)
+	if !ok {
+		log.Printf("[DNS] Не удалось прочитать исходный DNS %s; DNS не изменён", iface)
+		return
+	}
+	if err := rememberOriginalDNS(iface, orig); err != nil {
+		log.Printf("[DNS] Не удалось сохранить резерв DNS %s: %v; DNS не изменён", iface, err)
+		return
 	}
 	originalDNSByIf[iface] = orig
 	if err := setInterfaceDNS(iface, []string{"127.0.0.1"}); err != nil {

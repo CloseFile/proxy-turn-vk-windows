@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -17,6 +20,45 @@ const (
 	dnsBackupVersion  = 1
 	dnsBackupFileName = "dns_backup.json"
 )
+
+var ipv4Re = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
+
+// extractIPv4Servers вытаскивает IPv4-адреса из вывода netsh в порядке
+// появления. Первый сервер часто стоит в одной строке с подписью
+// ("... статически: 77.88.8.8"), поэтому искать нужно по всему выводу,
+// а не только в строках, состоящих из одного адреса.
+func extractIPv4Servers(out []byte) []string {
+	matches := ipv4Re.FindAll(out, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	servers := make([]string, 0, len(matches))
+	for _, m := range matches {
+		s := string(m)
+		if net.ParseIP(s) == nil {
+			continue
+		}
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		servers = append(servers, s)
+	}
+	return servers
+}
+
+// parseInterfaceDNSOutput отличает DHCP от статического DNS. В выводе netsh
+// DHCP-строка тоже содержит адрес ("... through DHCP: 192.168.1.1"), поэтому
+// вытаскивать адреса без проверки режима нельзя: DHCP-адрес сохранился бы как
+// статический и после восстановления перестал бы обновляться. Метка "DHCP:"
+// не зависит от локализации; имя интерфейса с DHCP двоеточия не содержит.
+func parseInterfaceDNSOutput(out []byte) []string {
+	if strings.Contains(strings.ToUpper(string(out)), "DHCP:") {
+		return nil
+	}
+	return extractIPv4Servers(out)
+}
 
 // dnsBackupFile — состояние, которое нужно вернуть, если процесс завершился
 // между подменой DNS и teardown. Хранится в %APPDATA%\wdtt.
@@ -114,13 +156,11 @@ func forgetOriginalDNSAt(path, iface string) error {
 	return saveDNSBackups(path, entries)
 }
 
-func rememberOriginalDNS(iface string, servers []string) {
+func rememberOriginalDNS(iface string, servers []string) error {
 	if iface == "" {
-		return
+		return nil
 	}
-	if err := rememberOriginalDNSAt(dnsBackupPath(), iface, servers); err != nil {
-		log.Printf("[DNS] Не удалось сохранить исходный DNS %s: %v", iface, err)
-	}
+	return rememberOriginalDNSAt(dnsBackupPath(), iface, servers)
 }
 
 func forgetOriginalDNS(iface string) {
@@ -132,14 +172,33 @@ func forgetOriginalDNS(iface string) {
 	}
 }
 
+// isOurDNSOverride отличает нашу подмену или её частичное восстановление от
+// чужого изменения. Частичное восстановление — это префикс сохранённого
+// списка: setInterfaceDNS сначала ставит первый сервер, затем добавляет
+// остальные, поэтому обрыв может оставить ровно начало списка.
+func isOurDNSOverride(current, saved []string) bool {
+	if len(current) == 1 && current[0] == "127.0.0.1" {
+		return true
+	}
+	if len(current) == 0 || len(current) > len(saved) {
+		return false
+	}
+	for i := range current {
+		if current[i] != saved[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // dnsRecoveryAction решает судьбу записи по текущему DNS интерфейса.
-// Восстанавливать можно только точную подмену WDTT (единственный 127.0.0.1):
-// если DNS уже другой, пользователь или другой VPN его изменили — не трогаем.
-func dnsRecoveryAction(current []string, ifaceExists bool) (restore, drop bool) {
+// Восстанавливать можно только нашу подмену или её частичное восстановление.
+// Если DNS уже другой, пользователь или другой VPN его изменили — не трогаем.
+func dnsRecoveryAction(current, saved []string, ifaceExists bool) (restore, drop bool) {
 	if !ifaceExists {
 		return false, false
 	}
-	if len(current) == 1 && current[0] == "127.0.0.1" {
+	if isOurDNSOverride(current, saved) {
 		return true, false
 	}
 	return false, true
@@ -184,7 +243,7 @@ func recoverStaleDNS() {
 			log.Printf("[DNS] Не удалось прочитать DNS %s, резерв оставлен", iface)
 			continue
 		}
-		restore, drop := dnsRecoveryAction(current, true)
+		restore, drop := dnsRecoveryAction(current, saved, true)
 		if !restore {
 			if drop {
 				log.Printf("[DNS] DNS %s уже изменён (%v), устаревший резерв удалён", iface, current)
