@@ -156,6 +156,9 @@ var (
 )
 
 func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, excludeDomains []string) error {
+	// Сначала возвращаем DNS, если прошлая сессия не успела выполнить teardown.
+	RecoverStaleDNS()
+
 	cfg, err := parseWireGuardConfig(rawConf)
 	if err != nil {
 		return err
@@ -316,6 +319,8 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		for iface, orig := range originalDNSByIf {
 			if err := restoreInterfaceDNS(iface, orig); err != nil {
 				log.Printf("[DNS] Не удалось восстановить DNS на %s: %v", iface, err)
+			} else {
+				forgetOriginalDNS(iface)
 			}
 			delete(originalDNSByIf, iface)
 		}
@@ -510,9 +515,17 @@ func setWindowsInterfaceDNS(iface, dns string) error {
 // getInterfaceDNS читает текущий список DNS-серверов интерфейса через netsh.
 // Возвращает nil, если DNS назначен через DHCP (пусто) или не удалось распарсить.
 func getInterfaceDNS(iface string) []string {
+	servers, _ := getInterfaceDNSOK(iface)
+	return servers
+}
+
+// getInterfaceDNSOK отличается от getInterfaceDNS тем, что различает пустой
+// список (DHCP) и ошибку чтения. Ошибку нельзя сохранять как оригинал: иначе
+// восстановление позже переключит статический DNS на DHCP.
+func getInterfaceDNSOK(iface string) ([]string, bool) {
 	out, err := hiddenCmd("netsh", "interface", "ipv4", "show", "dnsservers", fmt.Sprintf("name=%s", iface)).Output()
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	var servers []string
 	for _, line := range strings.Split(string(out), "\n") {
@@ -526,7 +539,7 @@ func getInterfaceDNS(iface string) []string {
 		}
 		servers = append(servers, s)
 	}
-	return servers
+	return servers, true
 }
 
 // setInterfaceDNS ставит список DNS-серверов на интерфейс. Первый сервер

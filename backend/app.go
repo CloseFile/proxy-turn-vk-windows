@@ -44,6 +44,8 @@ func NewApp(trayIcon []byte) *App {
 // и регистрируем трей (если включён).
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
+	// Возвращаем DNS, если прошлый процесс WDTT завершился без teardown.
+	core.RecoverStaleDNS()
 	a.restoreSettings()
 	a.orch = NewOrchestrator(ctx, a.onTrayUpdate)
 	a.startTrayIfNeeded()
