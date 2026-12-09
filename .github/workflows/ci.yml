@@ -20,6 +20,13 @@ jobs:
           check-latest: true
           cache: true
 
+      # Go-проверкам нужен файл для go:embed; настоящий фронтенд собирается отдельно.
+      - name: Prepare embed target for Go checks
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force frontend/dist | Out-Null
+          New-Item -ItemType File -Force frontend/dist/gitkeep | Out-Null
+
       # -unsafeptr=false: в COM-колбэках WebView2 uintptr неизбежно
       # превращается в unsafe.Pointer, и анализатор даёт ложные срабатывания.
       - name: Vet (desktop)
