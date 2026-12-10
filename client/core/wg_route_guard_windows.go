@@ -234,9 +234,8 @@ func (rt *wgRuntime) switchGateway(gw, iface string) {
 		return
 	}
 
-	if rt.dnsOverride {
-		overrideInterfaceDNS(iface)
-		_ = hiddenCmd("ipconfig", "/flushdns").Run()
+	if rt.dnsOverride && overrideInterfaceDNS(iface) {
+		flushDNSCache()
 	}
 
 	dnsProxyMu.Lock()
@@ -323,33 +322,4 @@ func applyTurnHostRoute(ip net.IP) {
 	if rt.addTurnRoute(ip, gw, iface) {
 		log.Printf("[ROUTE-GUARD] Новый TURN IP %s → /32 через %s (%s)", ip, gw, iface)
 	}
-}
-
-// overrideInterfaceDNS подменяет DNS интерфейса на 127.0.0.1, запоминая
-// оригинал для восстановления в teardown. Повторный вызов для того же
-// интерфейса — no-op.
-func overrideInterfaceDNS(iface string) {
-	if iface == "" {
-		return
-	}
-	dnsProxyMu.Lock()
-	defer dnsProxyMu.Unlock()
-	if _, done := originalDNSByIf[iface]; done {
-		return
-	}
-	orig, ok := getInterfaceDNSOK(iface)
-	if !ok {
-		log.Printf("[DNS] Не удалось прочитать исходный DNS %s; DNS не изменён", iface)
-		return
-	}
-	if err := rememberOriginalDNS(iface, orig); err != nil {
-		log.Printf("[DNS] Не удалось сохранить резерв DNS %s: %v; DNS не изменён", iface, err)
-		return
-	}
-	originalDNSByIf[iface] = orig
-	if err := setInterfaceDNS(iface, []string{"127.0.0.1"}); err != nil {
-		log.Printf("[DNS] Не удалось подменить системный DNS на %s: %v", iface, err)
-		return
-	}
-	log.Printf("[DNS] Системный DNS %s: %v → 127.0.0.1 (через локальный прокси)", iface, orig)
 }

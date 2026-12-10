@@ -7,274 +7,385 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"regexp"
+	"slices"
 	"sort"
-	"strings"
-	"sync"
 )
 
 const (
-	dnsBackupVersion  = 1
-	dnsBackupFileName = "dns_backup.json"
+	dnsBackupVersion = 2
+	dnsAutomatic     = "automatic"
+	dnsStatic        = "static"
 )
 
-var ipv4Re = regexp.MustCompile(`(?:\d{1,3}\.){3}\d{1,3}`)
-
-// extractIPv4Servers вытаскивает IPv4-адреса из вывода netsh в порядке
-// появления. Первый сервер часто стоит в одной строке с подписью
-// ("... статически: 77.88.8.8"), поэтому искать нужно по всему выводу,
-// а не только в строках, состоящих из одного адреса.
-func extractIPv4Servers(out []byte) []string {
-	matches := ipv4Re.FindAll(out, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(matches))
-	servers := make([]string, 0, len(matches))
-	for _, m := range matches {
-		s := string(m)
-		if net.ParseIP(s) == nil {
-			continue
-		}
-		if seen[s] {
-			continue
-		}
-		seen[s] = true
-		servers = append(servers, s)
-	}
-	return servers
+type dnsConfig struct {
+	Mode    string   `json:"mode"`
+	Servers []string `json:"servers,omitempty"`
+	raw     string   // исходное значение NameServer для проверки перед записью
 }
 
-// parseInterfaceDNSOutput отличает DHCP от статического DNS. В выводе netsh
-// DHCP-строка тоже содержит адрес ("... through DHCP: 192.168.1.1"), поэтому
-// вытаскивать адреса без проверки режима нельзя: DHCP-адрес сохранился бы как
-// статический и после восстановления перестал бы обновляться. Метка "DHCP:"
-// не зависит от локализации; имя интерфейса с DHCP двоеточия не содержит.
-func parseInterfaceDNSOutput(out []byte) []string {
-	if strings.Contains(strings.ToUpper(string(out)), "DHCP:") {
-		return nil
+func (d dnsConfig) valid() bool {
+	switch d.Mode {
+	case dnsAutomatic:
+		return len(d.Servers) == 0
+	case dnsStatic:
+		if len(d.Servers) == 0 {
+			return false
+		}
+		for _, s := range d.Servers {
+			ip, err := netip.ParseAddr(s)
+			if err != nil || !ip.Is4() || ip.IsUnspecified() {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
 	}
-	return extractIPv4Servers(out)
 }
 
-// dnsBackupFile — состояние, которое нужно вернуть, если процесс завершился
-// между подменой DNS и teardown. Хранится в %APPDATA%\wdtt.
+func (d dnsConfig) equal(other dnsConfig) bool {
+	return d.Mode == other.Mode && slices.Equal(d.Servers, other.Servers)
+}
+
+// Частичное восстановление: статический список — начало сохранённого.
+// Само по себе это не доказывает, что список укоротил WDTT, поэтому
+// при автоматическом восстановлении такой случай не трогаем.
+func isDNSPrefix(current, saved dnsConfig) bool {
+	if current.Mode != dnsStatic || saved.Mode != dnsStatic {
+		return false
+	}
+	if len(current.Servers) == 0 || len(current.Servers) >= len(saved.Servers) {
+		return false
+	}
+	return slices.Equal(current.Servers, saved.Servers[:len(current.Servers)])
+}
+
+var dnsLoopback = dnsConfig{Mode: dnsStatic, Servers: []string{"127.0.0.1"}}
+
+type dnsAdapter struct {
+	id    string
+	name  string
+	index uint32
+}
+
 type dnsBackupFile struct {
-	Version int                 `json:"version"`
-	Entries map[string][]string `json:"entries"`
+	Version int                  `json:"version"`
+	Entries map[string]dnsConfig `json:"entries"` // GUID адаптера → исходный IPv4 DNS
 }
 
-var dnsBackupMu sync.Mutex
+type dnsRecovery struct {
+	path     string
+	legacy   string
+	adapters func() ([]dnsAdapter, error)
+	read     func(dnsAdapter) (dnsConfig, error)
+	write    func(dnsAdapter, dnsConfig, dnsConfig) error
+	active   map[string]bool // подмены текущего сеанса; всё состояние под dnsProxyMu
+}
 
-func dnsBackupDir() string {
-	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-		return filepath.Join(dir, "wdtt")
+var windowsDNS = newWindowsDNSRecovery()
+
+func newWindowsDNSRecovery() dnsRecovery {
+	r := dnsRecovery{
+		adapters: listDNSAdapters,
+		read:     readAdapterDNS,
+		write:    writeAdapterDNS,
+		active:   make(map[string]bool),
 	}
-	return os.TempDir()
+	if dir, err := os.UserConfigDir(); err == nil && filepath.IsAbs(dir) {
+		r.path = filepath.Join(dir, "wdtt", "dns_backup_v2.json")
+		r.legacy = filepath.Join(dir, "wdtt", "dns_backup.json")
+	}
+	return r
 }
 
-func dnsBackupPath() string {
-	return filepath.Join(dnsBackupDir(), dnsBackupFileName)
-}
-
-func loadDNSBackups(path string) (map[string][]string, error) {
-	data, err := os.ReadFile(path)
+func (r *dnsRecovery) load() (map[string]dnsConfig, error) {
+	if r.path == "" {
+		return nil, errors.New("каталог для резерва DNS недоступен")
+	}
+	data, err := os.ReadFile(r.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return make(map[string]dnsConfig), nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return map[string][]string{}, nil
-		}
 		return nil, err
 	}
-	var f dnsBackupFile
-	if err := json.Unmarshal(data, &f); err != nil {
+	var file dnsBackupFile
+	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, err
 	}
-	if f.Version != dnsBackupVersion {
-		return nil, fmt.Errorf("unsupported DNS backup version %d", f.Version)
+	if file.Version != dnsBackupVersion || file.Entries == nil {
+		return nil, errors.New("неизвестный формат резерва DNS")
 	}
-	if f.Entries == nil {
-		f.Entries = map[string][]string{}
-	}
-	return f.Entries, nil
+	return file.Entries, nil
 }
 
-func saveDNSBackups(path string, entries map[string][]string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
-	data, err := json.MarshalIndent(dnsBackupFile{Version: dnsBackupVersion, Entries: entries}, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// rememberOriginalDNSAt сохраняет первый известный DNS интерфейса. Повторные
-// вызовы не перезаписывают оригинал значением 127.0.0.1 от прошлой сессии.
-func rememberOriginalDNSAt(path, iface string, servers []string) error {
-	dnsBackupMu.Lock()
-	defer dnsBackupMu.Unlock()
-	entries, err := loadDNSBackups(path)
-	if err != nil {
-		return err
-	}
-	if _, exists := entries[iface]; exists {
-		return nil
-	}
-	entries[iface] = append([]string(nil), servers...)
-	return saveDNSBackups(path, entries)
-}
-
-func forgetOriginalDNSAt(path, iface string) error {
-	dnsBackupMu.Lock()
-	defer dnsBackupMu.Unlock()
-	entries, err := loadDNSBackups(path)
-	if err != nil {
-		return err
-	}
-	if _, exists := entries[iface]; !exists {
-		return nil
-	}
-	delete(entries, iface)
+func (r *dnsRecovery) save(entries map[string]dnsConfig) error {
 	if len(entries) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		return nil
 	}
-	return saveDNSBackups(path, entries)
-}
-
-func rememberOriginalDNS(iface string, servers []string) error {
-	if iface == "" {
-		return nil
+	dir := filepath.Dir(r.path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
 	}
-	return rememberOriginalDNSAt(dnsBackupPath(), iface, servers)
-}
-
-func forgetOriginalDNS(iface string) {
-	if iface == "" {
-		return
-	}
-	if err := forgetOriginalDNSAt(dnsBackupPath(), iface); err != nil {
-		log.Printf("[DNS] Не удалось удалить резерв DNS %s: %v", iface, err)
-	}
-}
-
-// isOurDNSOverride отличает нашу подмену или её частичное восстановление от
-// чужого изменения. Частичное восстановление — это префикс сохранённого
-// списка: setInterfaceDNS сначала ставит первый сервер, затем добавляет
-// остальные, поэтому обрыв может оставить ровно начало списка.
-func isOurDNSOverride(current, saved []string) bool {
-	if len(current) == 1 && current[0] == "127.0.0.1" {
-		return true
-	}
-	if len(current) == 0 || len(current) > len(saved) {
-		return false
-	}
-	for i := range current {
-		if current[i] != saved[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// dnsRecoveryAction решает судьбу записи по текущему DNS интерфейса.
-// Восстанавливать можно только нашу подмену или её частичное восстановление.
-// Если DNS уже другой, пользователь или другой VPN его изменили — не трогаем.
-func dnsRecoveryAction(current, saved []string, ifaceExists bool) (restore, drop bool) {
-	if !ifaceExists {
-		return false, false
-	}
-	if isOurDNSOverride(current, saved) {
-		return true, false
-	}
-	return false, true
-}
-
-// RecoverStaleDNS восстанавливает DNS, оставшийся от сессии, которая не
-// успела выполнить teardown. Вызывается при старте приложения и при поднятии
-// туннеля. Восстановление идемпотентно: запись удаляется только после
-// успешного возврата DNS или если DNS уже изменили без нас.
-func RecoverStaleDNS() {
-	recoverStaleDNS()
-}
-
-func recoverStaleDNS() {
-	path := dnsBackupPath()
-	dnsBackupMu.Lock()
-	defer dnsBackupMu.Unlock()
-
-	entries, err := loadDNSBackups(path)
+	f, err := os.CreateTemp(dir, ".dns-backup-*")
 	if err != nil {
-		log.Printf("[DNS] Резерв DNS не читается (%s): %v", path, err)
-		return
+		return err
 	}
-	if len(entries) == 0 {
-		return
+	defer os.Remove(f.Name())
+	if err = json.NewEncoder(f).Encode(dnsBackupFile{Version: dnsBackupVersion, Entries: entries}); err == nil {
+		err = f.Sync()
 	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return replaceDNSBackup(f.Name(), r.path)
+}
 
-	names := make([]string, 0, len(entries))
-	for name := range entries {
-		names = append(names, name)
+// Старый резерв определяет лишь адаптер для предупреждения. Его пустой список
+// мог означать ошибку разбора netsh, а не DHCP, поэтому ничего из него не пишем.
+func (r *dnsRecovery) legacyNames() (map[string]json.RawMessage, error) {
+	if r.legacy == "" {
+		return nil, nil
 	}
-	sort.Strings(names)
+	data, err := os.ReadFile(r.legacy)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var file struct {
+		Version int                        `json:"version"`
+		Entries map[string]json.RawMessage `json:"entries"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, err
+	}
+	if file.Version != 1 {
+		return nil, errors.New("неизвестный формат старого резерва DNS")
+	}
+	return file.Entries, nil
+}
 
-	for _, iface := range names {
-		saved := entries[iface]
-		if !interfaceExists(iface) {
-			log.Printf("[DNS] Резерв для %s оставлен: интерфейс не найден", iface)
+func (r *dnsRecovery) pending() ([]DNSRecoveryNotice, error) {
+	entries, err := r.load()
+	if err != nil {
+		return nil, err
+	}
+	legacy, err := r.legacyNames()
+	if err != nil {
+		log.Printf("[DNS] Старый резерв DNS не читается: %v", err)
+	}
+	if len(entries) == 0 && len(legacy) == 0 {
+		return nil, nil
+	}
+	adapters, err := r.adapters()
+	if err != nil {
+		return nil, err
+	}
+	var notices []DNSRecoveryNotice
+	for _, a := range adapters {
+		if r.active[a.id] {
 			continue
 		}
-		current, ok := getInterfaceDNSOK(iface)
-		if !ok {
-			log.Printf("[DNS] Не удалось прочитать DNS %s, резерв оставлен", iface)
+		saved, found := entries[a.id]
+		_, old := legacy[a.name]
+		if !found && !old {
 			continue
 		}
-		restore, drop := dnsRecoveryAction(current, saved, true)
-		if !restore {
-			if drop {
-				log.Printf("[DNS] DNS %s уже изменён (%v), устаревший резерв удалён", iface, current)
-				delete(entries, iface)
+		current, err := r.read(a)
+		if err == nil && (current.equal(dnsLoopback) || isDNSPrefix(current, saved)) {
+			notices = append(notices, DNSRecoveryNotice{ID: a.id, Interface: a.name, CanRestore: found && saved.valid() && !saved.equal(dnsLoopback)})
+		}
+	}
+	sort.Slice(notices, func(i, j int) bool { return notices[i].Interface < notices[j].Interface })
+	return notices, nil
+}
+
+func (r *dnsRecovery) override(a dnsAdapter) (bool, error) {
+	if r.active[a.id] {
+		return false, nil
+	}
+	entries, err := r.load()
+	if err != nil {
+		return false, err
+	}
+	current, err := r.read(a)
+	if err != nil {
+		return false, err
+	}
+	if saved, found := entries[a.id]; found {
+		// Не заменяем полный резерв состоянием после неудачного восстановления.
+		if !saved.valid() {
+			return false, errors.New("резерв предыдущего сеанса повреждён")
+		}
+		if !saved.equal(current) {
+			if current.equal(dnsLoopback) || isDNSPrefix(current, saved) {
+				return false, errors.New("остался незавершённый резерв предыдущего сеанса")
 			}
-			continue
+			if !current.valid() {
+				return false, errors.New("исходный DNS не определён")
+			}
+			// DNS изменили без нас: это и есть новое исходное состояние.
+			entries[a.id] = current
+			if err := r.save(entries); err != nil {
+				return false, err
+			}
 		}
-		if err := restoreInterfaceDNS(iface, saved); err != nil {
-			log.Printf("[DNS] Не удалось восстановить DNS %s из резерва: %v", iface, err)
-			continue
+	} else {
+		if !current.valid() || current.equal(dnsLoopback) {
+			return false, errors.New("исходный DNS не определён или уже указывает на WDTT")
 		}
-		_ = hiddenCmd("ipconfig", "/flushdns").Run()
-		log.Printf("[DNS] DNS %s восстановлен после аварийного завершения: %v", iface, saved)
-		delete(entries, iface)
+		entries[a.id] = current
+		if err := r.save(entries); err != nil {
+			return false, err
+		}
 	}
+	if current.equal(dnsLoopback) {
+		return false, errors.New("не удалось определить DNS до подмены")
+	}
+	if err := r.write(a, current, dnsLoopback); err != nil {
+		return false, err
+	}
+	r.active[a.id] = true
+	return true, nil
+}
 
-	if len(entries) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("[DNS] Не удалось удалить файл резерва: %v", err)
+// И обычное отключение, и подтверждение в диалоге проверяют точную подмену.
+// Восстановление списка выполняется одной операцией, не по одному адресу.
+func (r *dnsRecovery) restore(a dnsAdapter, manual bool) error {
+	entries, err := r.load()
+	if err != nil {
+		return err
+	}
+	saved, found := entries[a.id]
+	if !found || !saved.valid() || saved.equal(dnsLoopback) {
+		return errors.New("прежние настройки DNS неизвестны")
+	}
+	current, err := r.read(a)
+	if err != nil {
+		return err
+	}
+	if current.equal(dnsLoopback) || (manual && isDNSPrefix(current, saved)) {
+		if err := r.write(a, current, saved); err != nil {
+			return err
 		}
+	} else if !current.equal(saved) {
+		if manual {
+			return errors.New("DNS уже изменён; восстановление отменено")
+		}
+		if isDNSPrefix(current, saved) {
+			// Похоже на наше неполное восстановление: резерв не теряем.
+			return nil
+		}
+		// DNS другого клиента: не трогаем, устаревший резерв удаляем.
+	}
+	delete(entries, a.id)
+	return r.save(entries)
+}
+
+func (r *dnsRecovery) restorePending(id string) error {
+	adapters, err := r.adapters()
+	if err != nil {
+		return err
+	}
+	for _, a := range adapters {
+		if a.id != id {
+			continue
+		}
+		if r.active[a.id] {
+			return errors.New("DNS используется текущим сеансом WDTT")
+		}
+		return r.restore(a, true)
+	}
+	return errors.New("сетевой адаптер для восстановления не найден")
+}
+
+func (r *dnsRecovery) findAdapter(name string) (dnsAdapter, error) {
+	adapters, err := r.adapters()
+	if err != nil {
+		return dnsAdapter{}, err
+	}
+	for _, a := range adapters {
+		if a.name == name {
+			return a, nil
+		}
+	}
+	return dnsAdapter{}, fmt.Errorf("сетевой адаптер %q не найден", name)
+}
+
+func (r *dnsRecovery) restoreActive() {
+	if len(r.active) == 0 {
 		return
 	}
-	if err := saveDNSBackups(path, entries); err != nil {
-		log.Printf("[DNS] Не удалось обновить файл резерва: %v", err)
+	defer clear(r.active)
+	adapters, err := r.adapters()
+	if err != nil {
+		log.Printf("[DNS] Не удалось получить список адаптеров; резерв оставлен: %v", err)
+		return
+	}
+	for _, a := range adapters {
+		if r.active[a.id] {
+			if err := r.restore(a, false); err != nil {
+				log.Printf("[DNS] Не удалось восстановить DNS %s; резерв оставлен: %v", a.name, err)
+			}
+		}
 	}
 }
 
-func interfaceExists(iface string) bool {
-	if iface == "" {
+func overrideInterfaceDNS(iface string) bool {
+	dnsProxyMu.Lock()
+	defer dnsProxyMu.Unlock()
+	if iface == "" || globalDNSProxy == nil {
 		return false
 	}
-	out, err := hiddenCmd("netsh", "interface", "ipv4", "show", "addresses", fmt.Sprintf("name=%s", iface)).Output()
-	return err == nil && len(out) > 0
+	a, err := windowsDNS.findAdapter(iface)
+	if err == nil {
+		var changed bool
+		changed, err = windowsDNS.override(a)
+		if changed {
+			log.Printf("[DNS] Системный DNS %s → 127.0.0.1 (через локальный прокси)", iface)
+		}
+		if err == nil {
+			return changed
+		}
+	}
+	log.Printf("[DNS] Не удалось подменить DNS %s: %v", iface, err)
+	return false
+}
+
+// PendingDNSRecovery проверяет состояние после прошлого сеанса, ничего не меняя.
+func PendingDNSRecovery() ([]DNSRecoveryNotice, error) {
+	dnsProxyMu.Lock()
+	defer dnsProxyMu.Unlock()
+	if globalDNSProxy != nil {
+		return nil, nil
+	}
+	return windowsDNS.pending()
+}
+
+// RestorePendingDNS вызывается только после явного выбора в диалоге.
+func RestorePendingDNS(id string) error {
+	dnsProxyMu.Lock()
+	if globalDNSProxy != nil {
+		dnsProxyMu.Unlock()
+		return errors.New("сначала отключите текущий сеанс WDTT")
+	}
+	err := windowsDNS.restorePending(id)
+	dnsProxyMu.Unlock()
+	if err != nil {
+		return err
+	}
+	flushDNSCache()
+	log.Print("[DNS] Восстановление DNS подтверждено")
+	return nil
 }

@@ -9,6 +9,7 @@ import SettingsPage from './pages/Settings';
 import Exclusions from './pages/Exclusions';
 import Toast from './components/Toast';
 import CloseDialog from './modals/CloseDialog';
+import DNSRecoveryDialog from './modals/DNSRecoveryDialog';
 import CaptchaSolve from './modals/CaptchaSolve';
 import { wdttLinkStore, parseWdttUrl } from './lib/utils/wdttLink';
 import { toastStore } from './lib/stores/toastStore';
@@ -185,6 +186,7 @@ export default function App() {
         </Route>
       </Routes>
       <Toast />
+      <DNSRecoveryDialog />
       {closeDialog && (
         <CloseDialog
           onClose={() => setCloseDialog(false)}

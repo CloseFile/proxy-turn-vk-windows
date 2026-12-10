@@ -144,21 +144,14 @@ var (
 	ipv6FirewallBlocked atomic.Bool
 )
 
-// globalDNSProxy и originalDNSByIf управляют локальным DNS-прокси на
-// 127.0.0.1:53 и оригинальным DNS пользователя, который мы временно
-// подменяем на 127.0.0.1, чтобы все приложения ходили через наш прокси
-// (а не через локальный DNS провайдера, который может перехватывать/резать).
+// dnsProxyMu защищает локальный DNS-прокси, исключения и резерв DNS.
 var (
 	dnsProxyMu          sync.Mutex
 	globalDNSProxy      *dnsProxy
-	originalDNSByIf     = make(map[string][]string)
 	activeDomainExcluder *domainExcluder // гибридный excluder для доменных исключений
 )
 
 func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, excludeDomains []string) error {
-	// Сначала возвращаем DNS, если прошлая сессия не успела выполнить teardown.
-	RecoverStaleDNS()
-
 	cfg, err := parseWireGuardConfig(rawConf)
 	if err != nil {
 		return err
@@ -309,35 +302,15 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 		// Останавливаем route guard, чтобы он не переставлял маршруты
 		// параллельно с их удалением.
 		stopRouteGuard()
-		// Сначала останавливаем DNS-прокси и возвращаем оригинальный DNS,
-		// чтобы приложения не потеряли резолв после удаления туннеля.
+		// Пока возвращаем DNS, прокси ещё обслуживает обращения на localhost.
 		dnsProxyMu.Lock()
+		windowsDNS.restoreActive()
 		if globalDNSProxy != nil {
 			globalDNSProxy.Stop()
 			globalDNSProxy = nil
 		}
-		for iface, orig := range originalDNSByIf {
-			current, ok := getInterfaceDNSOK(iface)
-			if !ok {
-				log.Printf("[DNS] Не удалось прочитать DNS на %s; резерв оставлен", iface)
-				delete(originalDNSByIf, iface)
-				continue
-			}
-			if !isOurDNSOverride(current, orig) {
-				log.Printf("[DNS] DNS на %s изменён во время сеанса (%v); не восстанавливаю", iface, current)
-				forgetOriginalDNS(iface)
-				delete(originalDNSByIf, iface)
-				continue
-			}
-			if err := restoreInterfaceDNS(iface, orig); err != nil {
-				log.Printf("[DNS] Не удалось восстановить DNS на %s: %v (резерв оставлен)", iface, err)
-			} else {
-				forgetOriginalDNS(iface)
-			}
-			delete(originalDNSByIf, iface)
-		}
 		dnsProxyMu.Unlock()
-		_ = hiddenCmd("ipconfig", "/flushdns").Run()
+		flushDNSCache()
 
 		// Останавливаем domain excluder (удаляет все /32 маршруты).
 		if activeDomainExcluder != nil {
@@ -410,9 +383,9 @@ func SetupWindowsWireGuard(rawConf, ifaceName string, customDNS []string, exclud
 				log.Printf("[DOMEXCL] Доменные исключения не активированы (gateway=%q, dns=%v)", origGateway, customDNS)
 			}
 
-			overrideInterfaceDNS(origIface)
-			// Сбрасываем кэш, чтобы новые запросы пошли сразу через прокси.
-			_ = hiddenCmd("ipconfig", "/flushdns").Run()
+			if overrideInterfaceDNS(origIface) {
+				flushDNSCache()
+			}
 		}
 	}
 
@@ -522,53 +495,6 @@ func setWindowsInterfaceAddress(iface, cidr string) error {
 
 func setWindowsInterfaceDNS(iface, dns string) error {
 	return runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=static", fmt.Sprintf("address=%s", dns), "register=primary", "validate=no")
-}
-
-// getInterfaceDNS читает текущий список DNS-серверов интерфейса через netsh.
-// Возвращает nil, если DNS назначен через DHCP (пусто) или не удалось распарсить.
-func getInterfaceDNS(iface string) []string {
-	servers, _ := getInterfaceDNSOK(iface)
-	return servers
-}
-
-// getInterfaceDNSOK отличается от getInterfaceDNS тем, что различает пустой
-// список (DHCP) и ошибку чтения. Ошибку нельзя сохранять как оригинал: иначе
-// восстановление позже переключит статический DNS на DHCP.
-func getInterfaceDNSOK(iface string) ([]string, bool) {
-	out, err := hiddenCmd("netsh", "interface", "ipv4", "show", "dnsservers", fmt.Sprintf("name=%s", iface)).Output()
-	if err != nil {
-		return nil, false
-	}
-	return parseInterfaceDNSOutput(out), true
-}
-
-// setInterfaceDNS ставит список DNS-серверов на интерфейс. Первый сервер
-// ставится через "set dnsservers source=static address=...", остальные
-// добавляются через "add dnsservers".
-func setInterfaceDNS(iface string, servers []string) error {
-	if len(servers) == 0 {
-		return nil
-	}
-	// Ставим первый — "set" всегда перезаписывает текущий список DNS.
-	if err := runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=static", fmt.Sprintf("address=%s", servers[0]), "register=primary", "validate=no"); err != nil {
-		return err
-	}
-	// Добавляем остальные (index=2, 3, ...).
-	for i := 1; i < len(servers); i++ {
-		if err := runNetsh("interface", "ipv4", "add", "dnsservers", fmt.Sprintf("name=%s", iface), fmt.Sprintf("address=%s", servers[i]), fmt.Sprintf("index=%d", i+1), "validate=no"); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// restoreInterfaceDNS восстанавливает оригинальные DNS-серверы интерфейса.
-// Если orig пуст — переключает на DHCP.
-func restoreInterfaceDNS(iface string, orig []string) error {
-	if len(orig) == 0 {
-		return runNetsh("interface", "ipv4", "set", "dnsservers", fmt.Sprintf("name=%s", iface), "source=dhcp", "validate=no")
-	}
-	return setInterfaceDNS(iface, orig)
 }
 
 func setWindowsInterfaceMetric(iface string, metric int) error {

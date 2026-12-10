@@ -2,6 +2,7 @@ package backend
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -44,8 +45,6 @@ func NewApp(trayIcon []byte) *App {
 // и регистрируем трей (если включён).
 func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
-	// Возвращаем DNS, если прошлый процесс WDTT завершился без teardown.
-	core.RecoverStaleDNS()
 	a.restoreSettings()
 	a.orch = NewOrchestrator(ctx, a.onTrayUpdate)
 	a.startTrayIfNeeded()
@@ -201,6 +200,28 @@ func (a *App) SetAutoStartSetting(enabled bool) error {
 }
 
 // ─── Методы, вызываемые из JS (Wails binding) ───
+
+// PendingDNSRecovery только проверяет резерв. Восстановление запускает пользователь.
+func (a *App) PendingDNSRecovery() ([]core.DNSRecoveryNotice, error) {
+	return core.PendingDNSRecovery()
+}
+
+func (a *App) RestorePendingDNS(id string) error {
+	return core.RestorePendingDNS(id)
+}
+
+func (a *App) OpenNetworkSettings() error {
+	root := os.Getenv("SystemRoot")
+	if stdruntime.GOOS != "windows" || !filepath.IsAbs(root) {
+		return errors.New("сетевые подключения Windows недоступны")
+	}
+	system := filepath.Join(root, "System32")
+	cmd := exec.Command(filepath.Join(system, "control.exe"), filepath.Join(system, "ncpa.cpl"))
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
+}
 
 // Connect — запустить сессию.
 func (a *App) Connect(p ConnectParams) error { return a.orch.Start(p) }

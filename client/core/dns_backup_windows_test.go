@@ -3,202 +3,260 @@
 package core
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
 )
 
-func TestDNSRecoveryAction(t *testing.T) {
-	tests := []struct {
-		name    string
-		current []string
-		saved   []string
-		exists  bool
-		restore bool
-		drop    bool
-	}{
-		{"loopback after crash", []string{"127.0.0.1"}, []string{"8.8.8.8"}, true, true, false},
-		{"partial restore first server", []string{"8.8.8.8"}, []string{"8.8.8.8", "1.1.1.1"}, true, true, false},
-		{"full restore already applied", []string{"8.8.8.8", "1.1.1.1"}, []string{"8.8.8.8", "1.1.1.1"}, true, true, false},
-		{"already restored by user", []string{"9.9.9.9"}, []string{"8.8.8.8"}, true, false, true},
-		{"dhcp after crash", nil, []string{"8.8.8.8"}, true, false, true},
-		{"saved DHCP, loopback remains", []string{"127.0.0.1"}, nil, true, true, false},
-		{"saved DHCP, user set DHCP", nil, nil, true, false, true},
-		{"adapter not found", []string{"127.0.0.1"}, []string{"8.8.8.8"}, false, false, false},
-		{"loopback plus foreign server", []string{"127.0.0.1", "9.9.9.9"}, []string{"8.8.8.8"}, true, false, true},
-	}
+var testDNSAdapter = dnsAdapter{id: "{6EB62B3A-416A-4DC9-BB58-7091F34D8087}", name: "Ethernet", index: 6}
+var testOriginalDNS = dnsConfig{Mode: dnsStatic, Servers: []string{"192.0.2.11", "192.0.2.12"}}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			restore, drop := dnsRecoveryAction(tt.current, tt.saved, tt.exists)
-			if restore != tt.restore || drop != tt.drop {
-				t.Fatalf("dnsRecoveryAction(%v, %v, %v) = (%v, %v), want (%v, %v)",
-					tt.current, tt.saved, tt.exists, restore, drop, tt.restore, tt.drop)
-			}
-		})
-	}
+type fakeDNS struct {
+	adapters []dnsAdapter
+	current  dnsConfig
+	writes   int
 }
 
-func TestExtractIPv4Servers(t *testing.T) {
-	tests := []struct {
-		name string
-		out  string
-		want []string
-	}{
-		{
-			name: "russian label keeps first server",
-			out:  "Настройка DNS-серверов для интерфейса \"Ethernet\" статически: 77.88.8.8\n                                    77.88.8.1\n",
-			want: []string{"77.88.8.8", "77.88.8.1"},
-		},
-		{
-			name: "english label keeps first server",
-			out:  "Statically Configured DNS Servers: 8.8.8.8\n                                    8.8.4.4\n",
-			want: []string{"8.8.8.8", "8.8.4.4"},
-		},
-		{
-			name: "dhcp has no addresses",
-			out:  "Configuration for interface \"Ethernet\"\n    DNS servers configured through DHCP: None\n",
-			want: nil,
-		},
-		{
-			name: "invalid and duplicate addresses",
-			out:  "999.1.1.1\n8.8.8.8\n8.8.8.8\n",
-			want: []string{"8.8.8.8"},
-		},
-		{
-			name: "interface name with digits is not an address",
-			out:  "Configuration for interface \"Ethernet 3\"\n    1.1.1.1\n",
-			want: []string{"1.1.1.1"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := extractIPv4Servers([]byte(tt.out))
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("extractIPv4Servers(%q) = %v, want %v", tt.out, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestParseInterfaceDNSOutput(t *testing.T) {
-	tests := []struct {
-		name string
-		out  string
-		want []string
-	}{
-		{
-			name: "static russian",
-			out:  "Configuration for interface \"Ethernet\"\n    Настройка DNS-серверов для интерфейса \"Ethernet\" статически: 77.88.8.8\n    77.88.8.1\n",
-			want: []string{"77.88.8.8", "77.88.8.1"},
-		},
-		{
-			name: "static english",
-			out:  "Configuration for interface \"Ethernet\"\n    Statically Configured DNS Servers: 8.8.8.8\n    8.8.4.4\n",
-			want: []string{"8.8.8.8", "8.8.4.4"},
-		},
-		{
-			name: "dhcp with assigned address is not static",
-			out:  "Configuration for interface \"Ethernet\"\n    DNS servers configured through DHCP: 192.168.1.1\n",
-			want: nil,
-		},
-		{
-			name: "dhcp none",
-			out:  "Configuration for interface \"Ethernet\"\n    DNS servers configured through DHCP: None\n",
-			want: nil,
-		},
-		{
-			name: "interface named DHCP does not match the mode",
-			out:  "Configuration for interface \"DHCP\"\n    Statically Configured DNS Servers: 1.1.1.1\n",
-			want: []string{"1.1.1.1"},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := parseInterfaceDNSOutput([]byte(tt.out))
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("parseInterfaceDNSOutput(%q) = %v, want %v", tt.out, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestDNSBackupSaveError(t *testing.T) {
+func newFakeDNS(t *testing.T) (*dnsRecovery, *fakeDNS) {
+	t.Helper()
 	dir := t.TempDir()
-	blocker := filepath.Join(dir, "blocker")
-	if err := os.WriteFile(blocker, []byte("x"), 0600); err != nil {
-		t.Fatalf("write blocker: %v", err)
+	f := &fakeDNS{adapters: []dnsAdapter{testDNSAdapter}, current: testOriginalDNS}
+	r := &dnsRecovery{
+		path:     filepath.Join(dir, "dns_backup_v2.json"),
+		legacy:   filepath.Join(dir, "dns_backup.json"),
+		adapters: func() ([]dnsAdapter, error) { return f.adapters, nil },
+		read:     func(dnsAdapter) (dnsConfig, error) { return f.current, nil },
+		write: func(_ dnsAdapter, current, target dnsConfig) error {
+			if !f.current.equal(current) {
+				return errors.New("DNS changed before write")
+			}
+			f.writes++
+			f.current = target
+			return nil
+		},
+		active: make(map[string]bool),
 	}
-	// Родитель пути — файл, поэтому MkdirAll/запись должны вернуть ошибку.
-	path := filepath.Join(blocker, dnsBackupFileName)
-	if err := rememberOriginalDNSAt(path, "Ethernet", []string{"8.8.8.8"}); err == nil {
-		t.Fatal("expected an error when the backup cannot be written")
-	}
+	return r, f
 }
 
-func TestDNSBackupKeepsFirstOriginal(t *testing.T) {
-	path := filepath.Join(t.TempDir(), dnsBackupFileName)
-
-	if err := rememberOriginalDNSAt(path, "Ethernet", []string{"8.8.8.8", "1.1.1.1"}); err != nil {
-		t.Fatalf("remember first: %v", err)
-	}
-	// Повторная подмена при переподключении не должна затереть оригинал.
-	if err := rememberOriginalDNSAt(path, "Ethernet", []string{"127.0.0.1"}); err != nil {
-		t.Fatalf("remember second: %v", err)
-	}
-
-	got, err := loadDNSBackups(path)
+func checkDNSBackup(t *testing.T, r *dnsRecovery, want dnsConfig, exists bool) {
+	t.Helper()
+	entries, err := r.load()
 	if err != nil {
-		t.Fatalf("load: %v", err)
+		t.Fatal(err)
 	}
-	want := []string{"8.8.8.8", "1.1.1.1"}
-	if !reflect.DeepEqual(got["Ethernet"], want) {
-		t.Fatalf("backup = %v, want %v", got["Ethernet"], want)
-	}
-}
-
-func TestDNSBackupDHCPAndForget(t *testing.T) {
-	path := filepath.Join(t.TempDir(), dnsBackupFileName)
-
-	if err := rememberOriginalDNSAt(path, "Ethernet", nil); err != nil {
-		t.Fatalf("remember DHCP: %v", err)
-	}
-	got, err := loadDNSBackups(path)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if servers, ok := got["Ethernet"]; !ok || len(servers) != 0 {
-		t.Fatalf("DHCP backup = %v (present=%v), want empty entry", servers, ok)
-	}
-
-	if err := forgetOriginalDNSAt(path, "Ethernet"); err != nil {
-		t.Fatalf("forget: %v", err)
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("backup file still exists: %v", err)
+	got, ok := entries[testDNSAdapter.id]
+	if ok != exists || (ok && !got.equal(want)) {
+		t.Fatalf("backup = %+v, exists=%v; want %+v, exists=%v", got, ok, want, exists)
 	}
 }
 
-func TestDNSBackupCorruptFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), dnsBackupFileName)
-	if err := os.WriteFile(path, []byte("{broken"), 0600); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	if _, err := loadDNSBackups(path); err == nil {
-		t.Fatal("expected an error for a corrupt backup")
+func overrideTestDNS(t *testing.T, r *dnsRecovery) {
+	t.Helper()
+	if changed, err := r.override(testDNSAdapter); !changed || err != nil {
+		t.Fatalf("override = %v, %v", changed, err)
 	}
 }
 
-func TestDNSBackupMissingFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), dnsBackupFileName)
-	got, err := loadDNSBackups(path)
-	if err != nil {
-		t.Fatalf("missing file: %v", err)
+func TestDNSRecoveryNeedsConfirmation(t *testing.T) {
+	r, f := newFakeDNS(t)
+	if notices, err := r.pending(); err != nil || len(notices) != 0 {
+		t.Fatalf("clean start: %v, %v", notices, err)
 	}
-	if len(got) != 0 {
-		t.Fatalf("missing file returned %v, want empty", got)
+
+	write := r.write
+	r.write = func(a dnsAdapter, current, target dnsConfig) error {
+		checkDNSBackup(t, r, testOriginalDNS, true)
+		return write(a, current, target)
+	}
+	overrideTestDNS(t, r)
+	r.write = write
+	if notices, err := r.pending(); err != nil || len(notices) != 0 {
+		t.Fatalf("running session: %v, %v", notices, err)
+	}
+
+	clear(r.active) // предыдущий процесс завершился без teardown
+	f.adapters[0].name = "Проводная сеть"
+	f.adapters[0].index = 27
+	notices, err := r.pending()
+	want := []DNSRecoveryNotice{{ID: testDNSAdapter.id, Interface: f.adapters[0].name, CanRestore: true}}
+	if err != nil || !reflect.DeepEqual(notices, want) {
+		t.Fatalf("pending after rename = %v, %v; want %v", notices, err, want)
+	}
+	if !f.current.equal(dnsLoopback) || f.writes != 1 {
+		t.Fatal("read-only startup changed DNS")
+	}
+	if changed, err := r.override(f.adapters[0]); changed || err == nil {
+		t.Fatalf("new connection after refusal = %v, %v", changed, err)
+	}
+	r.restoreActive()
+	checkDNSBackup(t, r, testOriginalDNS, true)
+	if !f.current.equal(dnsLoopback) || f.writes != 1 {
+		t.Fatal("refused or unresolved recovery changed DNS")
+	}
+
+	if err := r.restorePending(notices[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if !f.current.equal(testOriginalDNS) || f.writes != 2 {
+		t.Fatalf("restore should write the full ordered list once; got %+v, %d writes", f.current, f.writes)
+	}
+	checkDNSBackup(t, r, dnsConfig{}, false)
+}
+
+func TestDNSRecoveryDoesNotOverwriteOtherChanges(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		name := "shutdown"
+		if manual {
+			name = "dialog"
+		}
+		t.Run(name, func(t *testing.T) {
+			r, f := newFakeDNS(t)
+			overrideTestDNS(t, r)
+			changed := dnsConfig{Mode: dnsStatic, Servers: []string{"203.0.113.53"}}
+			f.current = changed // пользователь намеренно поставил другой DNS
+			if manual {
+				clear(r.active)
+				if err := r.restorePending(testDNSAdapter.id); err == nil {
+					t.Fatal("dialog did not detect concurrent DNS change")
+				}
+			} else {
+				r.restoreActive()
+			}
+			if f.writes != 1 || !f.current.equal(changed) {
+				t.Fatal("WDTT overwrote the current DNS")
+			}
+			checkDNSBackup(t, r, testOriginalDNS, manual)
+		})
+	}
+}
+
+func TestDNSPartialRestoreIsConfirmed(t *testing.T) {
+	r, f := newFakeDNS(t)
+	overrideTestDNS(t, r)
+	clear(r.active)
+	f.current = dnsConfig{Mode: dnsStatic, Servers: testOriginalDNS.Servers[:1]}
+	notices, err := r.pending()
+	if err != nil || len(notices) != 1 || !notices[0].CanRestore {
+		t.Fatalf("partial restore notice = %v, %v", notices, err)
+	}
+	if changed, err := r.override(testDNSAdapter); changed || err == nil {
+		t.Fatalf("override while recovery is unclear = %v, %v", changed, err)
+	}
+	if err := r.restorePending(testDNSAdapter.id); err != nil {
+		t.Fatal(err)
+	}
+	if !f.current.equal(testOriginalDNS) || f.writes != 2 {
+		t.Fatalf("partial list was not completed: %+v, writes=%d", f.current, f.writes)
+	}
+	checkDNSBackup(t, r, dnsConfig{}, false)
+}
+
+func TestDNSFailedRestoreKeepsOriginalAcrossReconnect(t *testing.T) {
+	r, f := newFakeDNS(t)
+	overrideTestDNS(t, r)
+	clear(r.active)
+	r.write = func(dnsAdapter, dnsConfig, dnsConfig) error {
+		f.writes++
+		return errors.New("write failed")
+	}
+	f.current = dnsLoopback
+	if err := r.restorePending(testDNSAdapter.id); err == nil {
+		t.Fatal("failed restore reported success")
+	}
+	if changed, err := r.override(testDNSAdapter); changed || err == nil {
+		t.Fatalf("override with incomplete recovery = %v, %v", changed, err)
+	}
+	r.restoreActive()
+	checkDNSBackup(t, r, testOriginalDNS, true)
+	if f.writes != 2 {
+		t.Fatalf("attempted unexpected write, total %d", f.writes)
+	}
+}
+
+func TestDNSRecoveryRestoresAutomaticOnShutdown(t *testing.T) {
+	r, f := newFakeDNS(t)
+	original := dnsConfig{Mode: dnsAutomatic}
+	f.current = original
+	overrideTestDNS(t, r)
+	checkDNSBackup(t, r, original, true)
+	r.restoreActive()
+	if !f.current.equal(original) || f.writes != 2 {
+		t.Fatalf("teardown = %+v, writes=%d", f.current, f.writes)
+	}
+	checkDNSBackup(t, r, dnsConfig{}, false)
+}
+
+func TestDNSLegacyBackupOnlyWarns(t *testing.T) {
+	r, f := newFakeDNS(t)
+	legacy := `{"version":1,"entries":{"Ethernet":null}}`
+	if err := os.WriteFile(r.legacy, []byte(legacy), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if notices, err := r.pending(); err != nil || len(notices) != 0 {
+		t.Fatalf("legacy backup without loopback: %v, %v", notices, err)
+	}
+	f.current = dnsLoopback
+	notices, err := r.pending()
+	if err != nil || len(notices) != 1 || notices[0].CanRestore {
+		t.Fatalf("legacy backup with loopback: %v, %v", notices, err)
+	}
+	if err := r.restorePending(testDNSAdapter.id); err == nil || f.writes != 0 {
+		t.Fatal("legacy backup must never be applied")
+	}
+	if data, err := os.ReadFile(r.legacy); err != nil || string(data) != legacy {
+		t.Fatalf("legacy backup changed: %q, %v", data, err)
+	}
+}
+
+func TestDNSOverrideFailsClosed(t *testing.T) {
+	for _, failure := range []string{"read", "storage", "corrupt", "unowned loopback"} {
+		t.Run(failure, func(t *testing.T) {
+			r, f := newFakeDNS(t)
+			switch failure {
+			case "read":
+				r.read = func(dnsAdapter) (dnsConfig, error) { return dnsConfig{}, errors.New("read failed") }
+			case "storage":
+				blocker := filepath.Join(filepath.Dir(r.path), "file")
+				if err := os.WriteFile(blocker, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				r.path = filepath.Join(blocker, "backup.json")
+			case "corrupt":
+				if err := os.WriteFile(r.path, []byte("{broken"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "unowned loopback":
+				f.current = dnsLoopback
+			}
+			if changed, err := r.override(testDNSAdapter); changed || err == nil || f.writes != 0 {
+				t.Fatalf("override = %v, %v; writes=%d", changed, err, f.writes)
+			}
+		})
+	}
+}
+
+func TestParseStaticNameServers(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		input string
+		want  dnsConfig
+		valid bool
+	}{
+		{"automatic", "", dnsConfig{Mode: dnsAutomatic}, true},
+		{"static ordered", "192.0.2.11, 192.0.2.12", testOriginalDNS, true},
+		{"sole loopback", "127.0.0.1", dnsLoopback, true},
+		{"unknown", "unknown", dnsConfig{}, false},
+		{"not IPv4", "::1", dnsConfig{}, false},
+		{"not an empty setting", "  ", dnsConfig{}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseStaticNameServers(tt.input)
+			if (err == nil) != tt.valid || (tt.valid && !got.equal(tt.want)) {
+				t.Fatalf("parse %q = %+v, %v; want %+v, valid=%v", tt.input, got, err, tt.want, tt.valid)
+			}
+		})
 	}
 }
